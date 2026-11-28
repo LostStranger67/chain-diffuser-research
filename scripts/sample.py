@@ -129,13 +129,16 @@ def main() -> None:
         flush=True,
     )
 
-    from transformers import AutoTokenizer
+    # Use tokenizers directly: this avoids importing transformers (and its
+    # huggingface-hub version gate) for a standalone local sampler.
+    from tokenizers import Tokenizer
 
-    tok = AutoTokenizer.from_pretrained(args.tokenizer, use_fast=True)
-    eos = int(tok.eos_token_id if tok.eos_token_id is not None else 0)
-    ids = tok(args.prompt, add_special_tokens=False, return_tensors="pt").input_ids
-    if ids.numel() == 0:
-        ids = torch.tensor([[eos]], dtype=torch.long)
+    tok = Tokenizer.from_pretrained(args.tokenizer)
+    eos = int(tok.token_to_id("<|endoftext|>") or 0)
+    ids_list = tok.encode(args.prompt, add_special_tokens=False).ids
+    if not ids_list:
+        ids_list = [eos]
+    ids = torch.tensor([ids_list], dtype=torch.long)
     bs = cfg.block_size
     pad = (-ids.shape[1]) % bs
     if pad:
