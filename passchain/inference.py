@@ -649,6 +649,11 @@ class BlockDiffusionEngine:
         self.bs = cfg.block_size
         self.cache_k: List[Optional[torch.Tensor]] = [None] * self.n_layers
         self.cache_v: List[Optional[torch.Tensor]] = [None] * self.n_layers
+        self.record_expert_stats = False
+        self.expert_hits = torch.zeros(
+            (cfg.n_moe_layers, cfg.n_phases, cfg.experts_per_phase),
+            dtype=torch.float32, device=self.device,
+        )
 
     def reset_cache(self):
         self.cache_k = [None] * self.n_layers
@@ -690,6 +695,10 @@ class BlockDiffusionEngine:
         top_idx = torch.topk(sel, self.cfg.top_k, dim=-1).indices
         top_w = torch.gather(probs, -1, top_idx)
         top_w = top_w / top_w.sum(-1, keepdim=True).clamp_min(1e-9)
+        if self.record_expert_stats:
+            self.expert_hits[mi, phase] += torch.bincount(
+                top_idx.reshape(-1), minlength=self.cfg.experts_per_phase
+            ).float()
         routed, _, _ = _dispatch_padded(xf, top_idx, top_w, wg, wd, cap_factor=4.0)
         routed = routed.view(1, -1, self.cfg.d_model).to(h.dtype)
         return routed + layer.ffn.shared(h)

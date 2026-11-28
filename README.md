@@ -122,6 +122,24 @@ dataset repo `LostStranger67/passchain-python-shards`, and commits the
 (auto-splitting the last shard into `val.bin` if needed), and only downloads
 from the shard repo when `/data/python_mix` is empty.  The B200 starts on the shards present at launch.  Override the data repo with `HF_DATA_REPO_ID`.
 
+## Local BF16 sampling (RTX 3090)
+
+After downloading `runs/passchain_3b_step500/ckpt_final.pt`:
+
+```bash
+python scripts/sample.py \
+  --config configs/passchain_3b_python.yaml \
+  --ckpt runs/passchain_3b_step500/ckpt_final.pt \
+  --prompt $'def binary_search(arr, target):\n' \
+  --blocks 4 --steps-per-block 8 \
+  --temperature 0.7 --top-p 0.9
+```
+
+Use `--temperature 0` for greedy decoding.  The sampler loads the weights
+directly in BF16, prefills clean prompt blocks with KV caching, runs the four
+PassChain phase routers, and prints peak VRAM, phase/expert working-set stats,
+and generation tok/s.
+
 ## Leg 1 — RTX PRO 6000 (0 → 7B tokens)
 
 ```bash
