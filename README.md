@@ -136,9 +136,11 @@ python scripts/sample.py \
 ```
 
 Use `--temperature 0` for greedy decoding.  The sampler loads the weights
-directly in BF16, prefills clean prompt blocks with KV caching, runs the four
+directly in BF16, prefills clean prompt blocks with KV caching, carries a short
+prompt tail into the first generated block without padding, runs the four
 PassChain phase routers, and prints peak VRAM, phase/expert working-set stats,
-and generation tok/s.
+and generation tok/s.  For early checkpoints, `--steps-per-block 32` gives a
+less noisy unmasking schedule.
 
 ## Leg 1 — RTX PRO 6000 (0 → 7B tokens)
 

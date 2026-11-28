@@ -281,7 +281,7 @@ class MoEFFN(nn.Module):
         B, T, D = x.shape
         N = B * T
         xf = x.reshape(N, D)
-        z = xf.float() @ self.router_w_full               # (N,40)
+        z = xf.float() @ self.router_w_full.float()        # (N,40)
         probs = torch.softmax(z, dim=-1)
         sel = z + self.bias_full
         top_idx = torch.topk(sel, self.top_k, dim=-1).indices
@@ -323,15 +323,16 @@ class MoEFFN(nn.Module):
             n_p = phase_sizes[p]
             end = start + n_p
             h_p = hs[start:end]
-            z = h_p.float() @ self.router_w[p].t()
+            z = h_p.float() @ self.router_w[p].float().t()
             probs = torch.softmax(z, dim=-1)
             sel = z + self.bias[p]
             top_idx = torch.topk(sel, self.top_k, dim=-1).indices
             top_w = torch.gather(probs, -1, top_idx)
             top_w = top_w / top_w.sum(-1, keepdim=True).clamp_min(1e-9)
-            top_idx_all[start:end] = top_idx
-            top_w_all[start:end] = top_w.to(xf.dtype)
             all_counts.append(_histogram(top_idx.reshape(-1), self.n_experts))
+            # Map local 0..15 window indices into the layer's global 40-expert pool.
+            top_idx_all[start:end] = top_idx + self.cfg.window_starts[p]
+            top_w_all[start:end] = top_w.to(xf.dtype)
             z_losses.append(z.logsumexp(dim=-1).pow(2).mean())
             start = end
         # Full 40-expert pool for this independent layer.
@@ -365,7 +366,7 @@ class MoEFFN(nn.Module):
             n_p = phase_sizes[p]
             end = start + n_p
             h_p = hs[start:end]
-            z = h_p.float() @ self.router_w[p].t()            # (n_p,16)
+            z = h_p.float() @ self.router_w[p].float().t()    # (n_p,16)
             probs = torch.softmax(z, dim=-1)
             sel = z + self.bias[p]
             top_idx = torch.topk(sel, self.top_k, dim=-1).indices

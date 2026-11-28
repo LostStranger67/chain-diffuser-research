@@ -31,7 +31,7 @@ import torch.nn.functional as F
 
 from .config import DiffConfig
 from .data import DomainEvalDataset
-from .model import DiffusionTransformer, apply_rope, _dispatch_padded
+from .model import DiffusionTransformer, apply_rope, _dispatch_grouped, _dispatch_padded
 
 
 # ---------------------------------------------------------------------------
@@ -689,7 +689,7 @@ class BlockDiffusionEngine:
     def _moe(self, layer, h, mi, phase):
         wg, wd = self.provider.weights_for(mi, phase)
         xf = h.reshape(-1, self.cfg.d_model).to(torch.bfloat16)
-        z = xf.float() @ layer.ffn.router_w[phase].t()
+        z = xf.float() @ layer.ffn.router_w[phase].float().t()
         probs = torch.softmax(z, dim=-1)
         sel = z + layer.ffn.bias[phase]
         top_idx = torch.topk(sel, self.cfg.top_k, dim=-1).indices
@@ -699,7 +699,17 @@ class BlockDiffusionEngine:
             self.expert_hits[mi, phase] += torch.bincount(
                 top_idx.reshape(-1), minlength=self.cfg.experts_per_phase
             ).float()
-        routed, _, _ = _dispatch_padded(xf, top_idx, top_w, wg, wd, cap_factor=4.0)
+        if self.cfg.spec.kind == "independent_layers" and hasattr(self.provider, "weights_for_chunk"):
+            # Match the training combined path: one 40-group GEMM with global
+            # expert ids, not four 16-expert padded windows.
+            start = self.cfg.window_starts[phase]
+            top_idx_global = top_idx + start
+            wg_full, wd_full = self.provider.weights_for_chunk(
+                mi, list(range(self.cfg.experts_per_layer))
+            )
+            routed, _, _ = _dispatch_grouped(xf, top_idx_global, top_w, wg_full, wd_full)
+        else:
+            routed, _, _ = _dispatch_padded(xf, top_idx, top_w, wg, wd, cap_factor=4.0)
         routed = routed.view(1, -1, self.cfg.d_model).to(h.dtype)
         return routed + layer.ffn.shared(h)
 
@@ -711,7 +721,7 @@ class BlockDiffusionEngine:
         a synchronous PCIe copy.
         """
         xf = h.reshape(-1, self.cfg.d_model).to(torch.bfloat16)
-        z = xf.float() @ layer.ffn.router_w_full
+        z = xf.float() @ layer.ffn.router_w_full.float()
         probs = torch.softmax(z, dim=-1)
         sel = z + layer.ffn.bias_full
         top_idx = torch.topk(sel, self.cfg.top_k, dim=-1).indices

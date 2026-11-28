@@ -45,18 +45,19 @@ def token_distribution(logits: torch.Tensor, temperature: float, top_p: float):
         sorted_probs = sorted_probs / sorted_probs.sum(dim=-1, keepdim=True).clamp_min(1e-9)
         probs = torch.zeros_like(probs).scatter(-1, sorted_idx, sorted_probs)
     pred = torch.multinomial(probs, num_samples=1).squeeze(-1)
-    conf = probs.gather(-1, pred[:, None]).squeeze(-1)
+    # Unmask by posterior confidence, not by the sampled token's probability.
+    conf = probs.max(dim=-1).values
     return pred, conf
 
 
 @torch.no_grad()
 def sample_blocks(engine: BlockDiffusionEngine, cfg: DiffConfig,
                   n_blocks: int, steps_per_block: int, temperature: float,
-                  top_p: float, seed: int) -> Tuple[torch.Tensor, Counter]:
+                  top_p: float, seed: int, prompt_tail: torch.Tensor,
+                  prompt_blocks: int) -> Tuple[torch.Tensor, Counter]:
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
     bs = cfg.block_size
-    prompt_blocks = (engine.cache_k[0].shape[2] if engine.cache_k[0] is not None else 0) // bs
     generated: List[torch.Tensor] = []
     phase_steps: Counter = Counter()
     for b in range(n_blocks):
@@ -64,6 +65,10 @@ def sample_blocks(engine: BlockDiffusionEngine, cfg: DiffConfig,
         pos_start = block_idx * bs
         xt = torch.full((1, bs), cfg.mask_token_id, dtype=torch.long, device=engine.device)
         known = torch.zeros(bs, dtype=torch.bool, device=engine.device)
+        if b == 0 and prompt_tail.numel():
+            tail = prompt_tail[:bs]
+            xt[0, : tail.numel()] = tail
+            known[: tail.numel()] = True
         last_pred = None
         last_conf = None
         for s in range(steps_per_block):
@@ -138,13 +143,15 @@ def main() -> None:
     ids_list = tok.encode(args.prompt, add_special_tokens=False).ids
     if not ids_list:
         ids_list = [eos]
-    ids = torch.tensor([ids_list], dtype=torch.long)
     bs = cfg.block_size
-    pad = (-ids.shape[1]) % bs
-    if pad:
-        ids = torch.cat([ids, torch.full((1, pad), eos, dtype=torch.long)], dim=1)
-    prompt_ids = ids.to(device)
-    print(f"[sample] prompt tokens={prompt_ids.shape[1]} ({prompt_ids.shape[1]//bs} clean blocks)", flush=True)
+    n_full = len(ids_list) // bs
+    full_ids = torch.tensor([ids_list[: n_full * bs]], dtype=torch.long, device=device)
+    prompt_tail = torch.tensor(ids_list[n_full * bs :], dtype=torch.long, device=device)
+    print(
+        f"[sample] prompt tokens={len(ids_list)} "
+        f"({n_full} full clean blocks + {prompt_tail.numel()} tail tokens; no padding)",
+        flush=True,
+    )
 
     ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     model = DiffusionTransformer(cfg)
@@ -158,7 +165,8 @@ def main() -> None:
     torch.cuda.reset_peak_memory_stats()
     provider = ResidentProvider(model, cfg)
     engine = BlockDiffusionEngine(model, cfg, provider, str(device))
-    engine.prefill(prompt_ids)
+    if n_full:
+        engine.prefill(full_ids)
     engine.expert_hits.zero_()
     engine.record_expert_stats = True
 
@@ -167,14 +175,17 @@ def main() -> None:
     generated, phase_steps = sample_blocks(
         engine, cfg, args.blocks, args.steps_per_block,
         args.temperature, args.top_p, args.seed,
+        prompt_tail, n_full,
     )
     torch.cuda.synchronize()
     elapsed = time.perf_counter() - t0
-    n_gen = generated.numel()
+    prompt_tail_len = int(prompt_tail.numel())
+    completion_ids = generated[prompt_tail_len:] if prompt_tail_len else generated
+    n_gen = completion_ids.numel()
     tok_s = n_gen / max(elapsed, 1e-9)
     peak = torch.cuda.max_memory_allocated() / 1e9
 
-    completion = tok.decode(generated.tolist(), skip_special_tokens=False)
+    completion = tok.decode(completion_ids.tolist(), skip_special_tokens=False)
     print("\n=== prompt ===")
     print(args.prompt, end="" if args.prompt.endswith("\n") else "\n")
     print("=== completion ===")
